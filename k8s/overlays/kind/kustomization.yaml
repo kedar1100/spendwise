@@ -1,0 +1,17 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+images:
+  - name: spendwise
+    newTag: local
+# Local kind demo only. Never use these credentials outside a throwaway cluster.
+generatorOptions:
+  disableNameSuffixHash: true
+secretGenerator:
+  - name: spendwise-secrets
+    literals:
+      - POSTGRES_DB=spendwise
+      - POSTGRES_USER=spendwise
+      - POSTGRES_PASSWORD=spendwise-local-dev-only
+      - DATABASE_URL=postgresql+psycopg://spendwise:spendwise-local-dev-only@spendwise-db:5432/spendwise

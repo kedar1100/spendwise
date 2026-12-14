@@ -1,0 +1,447 @@
+SPENDWISE - WHAT WAS DONE AND WHAT TO DO NEXT
+==============================================
+
+
+PART 1 - WHAT WAS ADDED
+------------------------
+The application code was already working. The work here was the delivery layer.
+
+Files added or changed:
+
+Dockerfile
+  Multi-stage image. Installs runtime dependencies in a builder layer, runs as
+  UID 10001, creates /app/data for the local SQLite volume, adds a HEALTHCHECK,
+  and expands ${PORT} at runtime so Render can choose the port.
+
+.dockerignore
+  Keeps Git, tests, virtualenvs, Terraform, Kubernetes, and docs out of the
+  build context.
+
+requirements.txt / requirements-dev.txt
+  Runtime and test dependencies are now separate. The production image no
+  longer ships pytest/httpx.
+
+docker-compose.yml
+  Local Docker run with a named volume for SQLite, PORT=8000, and restart policy.
+
+render.yaml
+  Optional Render Blueprint. It creates the free web service and free Postgres
+  in one click. Use this OR Terraform, not both.
+
+terraform/
+  versions.tf            Terraform/provider versions, commented remote backend
+  main.tf                render_postgres + render_web_service resources
+  variables.tf           repo URL, region, plans, names, auto-deploy flag
+  outputs.tf             service URL/ID, database ID/URL, deploy-hook reminder
+  terraform.tfvars.example
+  Terraform creates Render Postgres and wires its private connection string
+  into the web service as DATABASE_URL. Auto-deploy is disabled so only CI can
+  promote a commit.
+
+.github/workflows/ci.yml
+  Tests, Docker build, container health smoke test, GHCR publish, Kubernetes
+  manifest validation, Render deploy hook trigger.
+
+.github/workflows/terraform.yml
+  terraform fmt / init -backend=false / validate on Terraform changes. A manual
+  dispatch can run a read-only plan when Render credentials are configured.
+
+.github/workflows/kubernetes.yml
+  Optional manual deployment to any Kubernetes cluster using a base64 kubeconfig
+  stored in the KUBE_CONFIG secret.
+
+scripts/render_deploy.py
+  Calls the Render deploy hook with the exact commit SHA, then optionally polls
+  the Render API until the deploy is live or failed. Uses only the Python
+  standard library.
+
+k8s/
+  base/                  Namespace, ConfigMap, app Deployment, Service, Ingress,
+                         Postgres StatefulSet with a PVC, Secret example.
+  overlays/kind/         Local image tag + generated throwaway Secret.
+  overlays/prod/         GHCR image + production hostname patch.
+  README.md              Local and cluster deployment runbook.
+
+challenges.txt
+  Every real problem hit while building this.
+
+README.md
+  Updated architecture, local run, Render deployment, and limitations.
+
+
+PART 2 - IMPORTANT: RENDER AND KUBERNETES
+------------------------------------------
+Render is a Platform-as-a-Service. It runs Docker images, not Kubernetes
+manifests. There is no kubeconfig, node pool, or kubectl endpoint for Render.
+
+Therefore the delivery split is:
+
+  Render production path:
+    Dockerfile -> GitHub Actions -> GHCR image -> Render deploy hook
+    Terraform provisions Render Postgres + web service.
+
+  Kubernetes path (optional, portable):
+    k8s/ manifests -> kind locally, or EKS/AKS/GKE/k3s in any cloud.
+
+Both paths run the same image and the same /health endpoint. They are not
+deployed to each other.
+
+
+PART 3 - ONE-TIME SETUP (RENDER + TERRAFORM)
+---------------------------------------------
+Prerequisites:
+- Docker Desktop (for local image testing)
+- Terraform 1.6+ (1.9.x recommended)
+- GitHub CLI (gh) authenticated
+- A Render account with GitHub connected
+- The repository pushed to GitHub
+
+Step 0 - push the project to GitHub
+
+  git init
+  git add .
+  git commit -m "Add Docker, Terraform, GitHub Actions and Kubernetes deployment"
+  git branch -M main
+  git remote add origin https://github.com/YOUR_USER/spendwise.git
+  git push -u origin main
+
+  Render must be able to read the repository. For a private repository, install
+  the Render GitHub App on that repository first.
+
+Step 1 - create Render credentials
+
+  Render Dashboard -> Account Settings -> API Keys -> Create API Key.
+  Copy the owner ID from the dashboard URL or account/team settings:
+    personal: usr-...
+    team:     tea-...
+
+  PowerShell:
+    $env:RENDER_API_KEY  = "rnd_..."
+    $env:RENDER_OWNER_ID = "usr-..."
+
+  Bash:
+    export RENDER_API_KEY="rnd_..."
+    export RENDER_OWNER_ID="usr-..."
+
+  Never commit these values. Terraform reads them from the environment.
+
+Step 2 - configure and apply Terraform
+
+  cd terraform
+  Copy-Item terraform.tfvars.example terraform.tfvars
+  notepad terraform.tfvars
+
+  Set at least:
+    repo_url = "https://github.com/YOUR_USER/spendwise"
+
+  Then:
+
+  terraform init
+  terraform fmt
+  terraform validate
+  terraform plan -out tfplan
+  terraform apply tfplan
+
+  Save the outputs:
+  terraform output service_url
+  terraform output service_id
+  terraform output database_id
+
+  If the free plan is rejected by a future provider version, set:
+    plan = "starter"
+  in terraform.tfvars and apply again.
+
+Step 3 - add the deploy hook to GitHub
+
+  Open the Render dashboard -> spendwise -> Settings -> Deploy Hook.
+  Copy the URL (it is a secret).
+
+  Interactive:
+    gh secret set RENDER_DEPLOY_HOOK_URL
+
+  Non-interactive (PowerShell):
+    gh secret set RENDER_DEPLOY_HOOK_URL --body "https://api.render.com/deploy/..."
+
+  Optional, for CI deploy polling:
+    terraform output -raw service_id | gh secret set RENDER_SERVICE_ID
+    gh secret set RENDER_API_KEY
+
+  Optional, for the manual Terraform plan workflow:
+    gh secret set RENDER_OWNER_ID
+
+  The deploy hook is the only required secret. If it is missing, the deploy job
+  prints a skip message and does not fail the build.
+
+Step 4 - push a commit to trigger the pipeline
+
+  git push origin main
+
+  In GitHub Actions:
+    Tests
+    Build, smoke-test and publish image
+    Validate Kubernetes manifests
+    Deploy to Render
+
+  The deploy job only runs on pushes to main and after the other jobs pass.
+
+Step 5 - verify
+
+  Open the service URL from `terraform output service_url`.
+  Check:
+    https://<service>.onrender.com/health   -> {"status":"ok"}
+    https://<service>.onrender.com/         -> dashboard loads
+  Add an expense, refresh, and confirm it is stored in Postgres.
+
+  In the Render dashboard:
+  - Events/Logs show the deploy.
+  - The service should be Live.
+  - Postgres should be Available.
+
+
+PART 4 - BLUEPRINT PATH (NO TERRAFORM)
+---------------------------------------
+Use this only if you do not want Terraform. Do not run it on a service already
+created by Terraform.
+
+  1. Push the repository with render.yaml.
+  2. Render Dashboard -> New -> Blueprint.
+  3. Select the repository and apply.
+  4. Render creates "spendwise" and "spendwise-db" in Singapore.
+  5. Copy the deploy hook and set RENDER_DEPLOY_HOOK_URL as above.
+  6. Push to main.
+
+render.yaml uses autoDeployTrigger: off, so the same CI-controlled deployment
+flow applies. Blueprint auto-sync may still redeploy when render.yaml changes;
+turn Blueprint auto-sync off if you want fully manual infrastructure changes.
+
+If a Blueprint-managed service already exists and you later adopt Terraform,
+import it first instead of creating a duplicate:
+  terraform import render_web_service.app srv-...
+  terraform import render_postgres.db dpg-...
+
+
+PART 5 - HOW THE PIPELINE WORKS
+--------------------------------
+ci.yml
+
+  test
+    Installs requirements-dev.txt and runs pytest.
+
+  docker
+    Buildx builds the image with GitHub Actions layer cache.
+    Starts the container on port 8000 and polls /health for 60 seconds.
+    On push to main, tags and pushes:
+      ghcr.io/<owner>/spendwise:<full-sha>
+      ghcr.io/<owner>/spendwise:latest
+    GHCR requires a lowercase name; the workflow lowercases GITHUB_REPOSITORY.
+
+  manifests
+    Runs kustomize builds for base + kind + prod overlays and validates them
+    with kubeconform -strict.
+
+  deploy
+    Requires docker and manifests.
+    Runs on main only, in the "production" GitHub environment.
+    Calls scripts/render_deploy.py.
+    Appends ?ref=<commit> to the deploy hook.
+    If RENDER_API_KEY and RENDER_SERVICE_ID exist, polls the Render API until
+    status is live, or fails on build_failed/update_failed/canceled.
+
+terraform.yml
+  Runs on terraform/** changes and manual dispatch.
+  Always: fmt -check, init -backend=false, validate.
+  Manual only: plan, if RENDER_API_KEY and RENDER_OWNER_ID secrets exist.
+  It does not apply, because local state would not survive an ephemeral runner.
+  For CI apply, configure a remote backend first (see below).
+
+kubernetes.yml
+  Manual only. Decodes KUBE_CONFIG, applies the chosen overlay, pins the
+  Deployment to ghcr.io/<owner>/spendwise:<commit-sha>, waits for rollout.
+
+
+PART 6 - KUBERNETES PATH
+-------------------------
+Render cannot use these manifests. Use them locally or on a cluster.
+
+Local kind:
+
+  kind create cluster --name spendwise
+
+  kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/kind/deploy.yaml
+  kubectl -n ingress-nginx wait --for=condition=ready pod \
+    --selector=app.kubernetes.io/component=controller --timeout=180s
+
+  docker build -t spendwise:local .
+  kind load docker-image spendwise:local --name spendwise
+
+  kubectl apply -k k8s/overlays/kind
+  kubectl -n spendwise rollout status deployment/spendwise --timeout=180s
+
+  Add 127.0.0.1 spendwise.local to the hosts file, then:
+    http://spendwise.local/health
+
+Managed cluster:
+
+  1. Push the image to GHCR (the CI already does this on main).
+  2. Create the Secret out-of-band:
+       kubectl create namespace spendwise
+       kubectl -n spendwise create secret generic spendwise-secrets \
+         --from-literal=POSTGRES_DB=spendwise \
+         --from-literal=POSTGRES_USER=spendwise \
+         --from-literal=POSTGRES_PASSWORD='...' \
+         --from-literal=DATABASE_URL='postgresql+psycopg://spendwise:...@spendwise-db:5432/spendwise'
+  3. Edit image/hostname in k8s/overlays/prod/kustomization.yaml and
+     k8s/overlays/prod/ingress-patch.yaml.
+  4. kubectl apply -k k8s/overlays/prod
+  5. kubectl -n spendwise rollout status deployment/spendwise --timeout=300s
+
+  For the GitHub workflow, store a base64 kubeconfig:
+    PowerShell:
+      [Convert]::ToBase64String([IO.File]::ReadAllBytes("$HOME\.kube\config")) |
+        gh secret set KUBE_CONFIG
+    Bash:
+      base64 -w0 ~/.kube/config | gh secret set KUBE_CONFIG
+
+  Then run the "Kubernetes (optional)" workflow from the Actions tab.
+  The workflow does not create or update the app Secret, so it cannot overwrite
+  production credentials.
+
+
+PART 7 - EVERY COMMAND USED (AND WHAT IT DOES)
+-----------------------------------------------
+Application / tests:
+  python -m venv .venv           create isolated Python environment
+  pip install -r requirements-dev.txt
+                                 install runtime + test dependencies
+  uvicorn app.main:app --reload  run the app locally with auto-reload
+  pytest -q                      run the test suite
+
+Docker:
+  docker build -t spendwise:local .
+                                 build the production image
+  docker run --rm -p 8000:8000 -e PORT=8000 spendwise:local
+                                 run the image locally
+  docker compose up --build      run the compose stack with a SQLite volume
+  docker compose down            stop the stack (volume is kept)
+  docker tag ... ...             add GHCR/sha tags
+  docker push ...                publish the image
+  docker logs <container>        inspect startup failures
+  docker rm -f <container>       clean up CI smoke-test containers
+
+Terraform:
+  terraform init                 download the Render provider
+  terraform fmt                  format HCL
+  terraform validate             static validation of variables/resources
+  terraform plan -out tfplan     preview changes
+  terraform apply tfplan         create/update Render Postgres + web service
+  terraform output service_url   print the public URL
+  terraform output service_id    print the ID used for deploy polling
+  terraform destroy              delete all managed Render resources (and data)
+
+GitHub CLI:
+  gh auth login                  authenticate
+  gh secret set NAME             store a repository secret
+  gh workflow run <file>         manually start a workflow
+  gh run list / gh run watch     inspect CI/CD runs
+
+Terraform / Render resources and functions:
+  render_postgres.db
+    Creates the managed Postgres instance.
+  render_postgres.db.connection_info.internal_connection_string
+    Private URL injected into the app as DATABASE_URL.
+  render_web_service.app
+    Creates the Docker-backed Render web service.
+  render_web_service.app.runtime_source.docker
+    Tells Render which repo, branch, Dockerfile, and build context to use.
+  render_web_service.app.env_vars
+    Sets PORT and DATABASE_URL.
+  render_web_service.app.health_check_path
+    Uses /health for zero-downtime deploys.
+  lifecycle.ignore_changes
+    Prevents Render-managed free-plan fields from causing drift.
+
+Kubernetes:
+  kubectl kustomize <dir>         render manifests without applying
+  kubectl apply -k <dir>          apply a Kustomize overlay
+  kubectl -n spendwise get ...    inspect resources
+  kubectl -n spendwise logs ...   inspect app/Postgres logs
+  kubectl -n spendwise rollout status deployment/spendwise
+                                 wait for a healthy rollout
+  kubectl -n spendwise set image deployment/spendwise spendwise=<image>
+                                 pin the running image to an exact tag
+  kubectl -n spendwise port-forward svc/spendwise 8080:80
+                                 access the service without Ingress
+  kubectl delete -k <dir>         remove resources
+  kind create/load/delete         local Kubernetes lifecycle
+
+App and script functions:
+  _database_url()                normalises postgres:// / postgresql:// to
+                                 postgresql+psycopg://
+  get_db()                       request-scoped SQLAlchemy session
+  create_tables()                startup schema creation (no migrations yet)
+  /health                        lightweight liveness/readiness endpoint
+  with_ref()                     adds ?ref=<sha> to the deploy hook safely
+  http_json()                    stdlib HTTP client for the Render API
+  latest_deploy()                finds the deploy when Render returns 202
+  wait_for_deploy()              polls until live or failed
+  main()                         deploy entry point used by GitHub Actions
+
+
+PART 8 - WHAT I WANT TO DO NEXT (PRODUCTION HARDENING)
+-------------------------------------------------------
+1. Add Alembic migrations. Startup create_all() is fine for a demo but unsafe
+   for changing a production schema.
+2. Add authentication and authorization before storing any real data. The demo
+   currently has no login, CSRF protection, or multi-tenant isolation.
+3. Move Terraform state to a remote backend (S3 + DynamoDB lock, or Terraform
+   Cloud) and let CI run plan/apply behind a protected environment approval.
+4. Add a staging Render environment and pull-request previews.
+5. Add a custom domain and TLS on Render; add HSTS and secure cookies once auth
+   exists.
+6. Add monitoring: uptime check on /health, Render alerts, Sentry for exceptions,
+   and structured request logs.
+7. Move from free Postgres to a paid plan with backups/PITR before storing data
+   that matters. Free databases expire after 30 days.
+8. Add image supply-chain controls: pin base images and deploy by digest, run
+   Trivy/Grype, enable Dependabot or Renovate.
+9. For Kubernetes: add HPA, PodDisruptionBudget, NetworkPolicy, cert-manager,
+   and external/managed Postgres. The current in-cluster Postgres is a demo.
+10. Use a real secret manager (External Secrets Operator, Sealed Secrets, or a
+    cloud secret manager) instead of hand-created Kubernetes Secrets.
+11. Add tests for the form validation and delete flow, not only /health.
+12. Add a Makefile or task runner so the long command list lives in one place.
+
+
+PART 9 - CLEANUP
+-----------------
+Render / Terraform:
+  cd terraform
+  terraform destroy
+
+  This deletes the Render web service and the Postgres database. Export any
+  data you need first. Free Postgres data is not backed up.
+
+Kubernetes:
+  kubectl delete -k k8s/overlays/kind
+  kind delete cluster --name spendwise
+
+Optional:
+  - Revoke the Render API key.
+  - Delete old GHCR package versions.
+  - Remove repository secrets that are no longer used.
+
+
+PART 10 - QUICK CHECKLIST
+--------------------------
+[ ] Repository pushed to GitHub and Render has access
+[ ] RENDER_API_KEY and RENDER_OWNER_ID set locally
+[ ] terraform.tfvars has the correct repo_url
+[ ] terraform init / fmt / validate / plan / apply succeeded
+[ ] RENDER_DEPLOY_HOOK_URL added to GitHub secrets
+[ ] Optional RENDER_API_KEY + RENDER_SERVICE_ID added for polling
+[ ] Push to main; all four CI jobs passed
+[ ] /health returns {"status":"ok"}
+[ ] Expense add/delete works against Postgres
+[ ] Render dashboard shows Live
+[ ] Free Postgres expiry date noted (30 days)
+[ ] Optional: Kubernetes cluster deployed and /health checked

@@ -1,0 +1,16 @@
+# Copy to terraform.tfvars and adjust. terraform.tfvars is gitignored.
+repo_url = "https://github.com/your-github-user/spendwise"
+branch   = "main"
+
+service_name = "spendwise"
+region       = "singapore"
+
+# Free plans are fine for a demo.
+plan          = "free"
+database_plan = "free"
+
+postgres_version = "17"
+database_name    = "spendwise"
+database_user    = "spendwise"
+
+enable_auto_deploy = false

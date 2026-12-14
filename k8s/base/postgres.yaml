@@ -1,0 +1,85 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: spendwise-db
+  namespace: spendwise
+  labels:
+    app.kubernetes.io/name: spendwise-db
+    app.kubernetes.io/part-of: spendwise
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: spendwise-db
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: spendwise-db
+  namespace: spendwise
+  labels:
+    app.kubernetes.io/name: spendwise-db
+    app.kubernetes.io/part-of: spendwise
+spec:
+  serviceName: spendwise-db
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: spendwise-db
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: spendwise-db
+        app.kubernetes.io/part-of: spendwise
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: postgres
+              containerPort: 5432
+          envFrom:
+            - secretRef:
+                name: spendwise-secrets
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi

@@ -1,0 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+# Replace with your own GHCR image. The GitHub Actions Kubernetes workflow
+# overrides the tag with the exact commit SHA at deploy time.
+images:
+  - name: spendwise
+    newName: ghcr.io/your-github-user/spendwise
+    newTag: latest
+patches:
+  - path: ingress-patch.yaml

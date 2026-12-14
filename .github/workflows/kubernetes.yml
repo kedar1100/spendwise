@@ -1,0 +1,64 @@
+name: Kubernetes (optional)
+
+# Render does not expose a Kubernetes cluster. This workflow deploys the
+# portable manifests in k8s/ to any cluster you control (kind, k3s, EKS, AKS,
+# GKE, ...). It is opt-in and requires the KUBE_CONFIG secret.
+
+on:
+  workflow_dispatch:
+    inputs:
+      overlay:
+        description: Kustomize overlay to deploy
+        type: choice
+        default: overlays/prod
+        options:
+          - overlays/prod
+          - base
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kubernetes-${{ inputs.overlay }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Apply manifests
+    runs-on: ubuntu-latest
+    environment:
+      name: kubernetes
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.31.0
+      - name: Configure kubeconfig
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KUBE_CONFIG" ]; then
+            echo "::error::KUBE_CONFIG secret is not set (base64-encoded kubeconfig)."
+            exit 1
+          fi
+          mkdir -p "$HOME/.kube"
+          printf '%s' "$KUBE_CONFIG" | base64 --decode > "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+      - name: Verify cluster access
+        run: kubectl cluster-info
+      - name: Apply overlay
+        run: kubectl apply -k "k8s/${{ inputs.overlay }}"
+      - name: Pin the deployment to this commit's image
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}"
+          kubectl -n spendwise set image deployment/spendwise "spendwise=${IMAGE}"
+      - name: Wait for rollout
+        run: kubectl -n spendwise rollout status deployment/spendwise --timeout=300s
+      - name: Show resources
+        if: always()
+        run: |
+          kubectl -n spendwise get deploy,statefulset,svc,ingress,pods -o wide || true

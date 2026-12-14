@@ -1,0 +1,5 @@
+body { background: #f5f7fb; }
+.metric-card { border: 0; box-shadow: 0 4px 18px rgba(20,35,70,.05); }
+.card { border: 0; border-radius: 14px; box-shadow: 0 4px 18px rgba(20,35,70,.05); }
+.table > :not(caption) > * > * { padding: .85rem .5rem; }
+.empty-state { border: 1px dashed #d6dce8; border-radius: 12px; }

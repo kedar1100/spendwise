@@ -1,0 +1,17 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: spendwise
+  namespace: spendwise
+spec:
+  rules:
+    - host: spendwise.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: spendwise
+                port:
+                  name: http

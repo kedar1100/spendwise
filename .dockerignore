@@ -1,0 +1,17 @@
+.git
+.github
+.venv
+__pycache__
+.pytest_cache
+*.pyc
+.env
+.env.*
+spendwise.db
+data
+tests
+terraform
+k8s
+docs
+*.md
+challenges.txt
+next.txt

@@ -1,0 +1,15 @@
+services:
+  spendwise:
+    build:
+      context: .
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: sqlite:///./data/spendwise.db
+      PORT: "8000"
+    volumes:
+      - spendwise_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  spendwise_data:

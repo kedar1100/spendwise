@@ -1,0 +1,312 @@
+SPENDWISE DEPLOYMENT - CHALLENGES FACED
+=======================================
+
+This file records the real problems and trade-offs hit while turning SpendWise
+into a deployable project with Docker, GitHub Actions, Terraform, Kubernetes,
+and Render. It also records what could not be verified from this machine.
+
+
+1. Render is a PaaS, not a Kubernetes cluster
+------------------------------------------------
+The request was to "deploy on Render using Kubernetes". Render does not expose a
+Kubernetes API and does not run user-supplied Kubernetes manifests. It builds a
+Dockerfile (or pulls an image) and runs it as a Render service.
+
+Resolution:
+- Render deployment uses Docker + Terraform + a GitHub Actions deploy hook.
+- Kubernetes manifests are provided for kind and any real cluster (EKS, AKS,
+  GKE, k3s) under k8s/.
+- CI validates the manifests with kustomize + kubeconform so they cannot rot.
+This is deliberately documented instead of pretending the two models are the
+same.
+
+2. No Render credentials in the build environment
+--------------------------------------------------
+A live `terraform apply` needs RENDER_API_KEY and RENDER_OWNER_ID, and a deploy
+hook needs access to the Render dashboard. Those were not available here, so the
+final live apply/trigger is the one step the repository owner must run.
+
+Mitigation:
+- Configuration is complete and reproducible.
+- Terraform formatting/validation, Docker build/smoke test, tests, and manifest
+  validation can all run without Render credentials.
+- next.txt contains the exact commands and secret names.
+
+3. Free Render tier limitations change the architecture
+--------------------------------------------------------
+Render's free plan is useful for a demo but has important limits:
+- Free Postgres expires 30 days after creation.
+- Only one free Postgres database per workspace.
+- 1 GB storage, no backups, no managed connection pooling.
+- Free web services spin down after inactivity, so the first request is slow.
+- Free web services do not support persistent disks.
+
+Because of the no-disk rule, SQLite cannot be the production database. The
+project already supported PostgreSQL through DATABASE_URL, so Render Postgres
+became the production datastore and SQLite stayed local-only.
+
+4. Render injects its own PORT
+-------------------------------
+Render routes traffic to the port in the PORT environment variable (10000 by
+default for Docker services). A hard-coded 8000 would fail the health check.
+The Dockerfile now runs:
+    uvicorn ... --port ${PORT}
+with a shell-form CMD so the variable is expanded at runtime, and Terraform
+sets PORT=10000 explicitly. The image still falls back to 8000 locally.
+
+5. SQLite + non-root container + named volume permissions
+----------------------------------------------------------
+The original image ran as UID 10001 but did not create /app/data. On Linux a
+fresh named volume is initialised from the image directory; if that directory
+does not exist or is not owned by the runtime user, SQLite cannot create the
+database file.
+
+Resolution:
+- The Dockerfile creates /app/data and chowns /app to appuser before switching
+  users.
+- docker-compose.yml mounts the named volume at /app/data.
+Persistent data in production still uses Postgres, not this volume.
+
+6. No curl in python:slim for the Docker HEALTHCHECK
+-----------------------------------------------------
+Adding curl just for a health check increases the attack surface and image size.
+The health check now uses Python's standard urllib against /health and honours
+PORT. The same idea is used by the CI smoke test with curl on the runner.
+
+7. Test dependencies were inside the production image
+------------------------------------------------------
+requirements.txt contained pytest and httpx, so every production image shipped
+the test stack. Dependencies were split:
+- requirements.txt      runtime only
+- requirements-dev.txt  runtime + pytest + httpx
+CI and the README use requirements-dev.txt; the image only installs runtime
+dependencies. A multi-stage build keeps pip and build leftovers out of the
+final layer.
+
+8. PostgreSQL URL schemes are inconsistent across providers
+------------------------------------------------------------
+Render and other providers emit `postgres://` or `postgresql://`, while
+SQLAlchemy's psycopg driver expects `postgresql+psycopg://`. Passing the raw
+value would raise "Can't load plugin: sqlalchemy.dialects:postgres".
+
+The app already normalises both forms in app/database.py. Terraform passes
+Render's internal connection string directly, and that normalisation makes it
+safe. The internal URL is used so traffic stays on Render's private network.
+
+9. Auto-deploy can ship untested commits
+-----------------------------------------
+Render's default auto-deploy would rebuild on every push, including a commit
+whose tests failed. The service is created with auto_deploy_trigger = "off"
+and CI triggers the deploy hook only after tests, the Docker smoke test, and
+manifest validation pass.
+
+The deploy hook is called with ?ref=<commit SHA> so the deployed revision is the
+same commit that CI verified, not whatever happened to be on main later.
+
+10. Deploy hook URLs are not available through Terraform
+---------------------------------------------------------
+The Render provider exposes the service ID and URL but not the deploy hook URL
+(open provider issue #75). The hook is also a secret.
+
+Resolution:
+- Terraform outputs a reminder to copy the hook from the Render dashboard.
+- The hook is stored as the RENDER_DEPLOY_HOOK_URL GitHub secret.
+- scripts/render_deploy.py never prints the hook URL.
+- Optional RENDER_API_KEY + RENDER_SERVICE_ID enable polling the Render API
+  until the deploy is live or failed.
+
+11. Deploy hooks can return 202 instead of 200
+-----------------------------------------------
+When another deploy is already running and the workspace uses the "Wait"
+overlapping-deploy policy, Render returns 202 with no deploy ID. The helper
+script handles that by querying the latest deploy through the API before
+polling, instead of assuming the response body always contains an ID.
+
+12. Terraform state is the hard part of CI applying infrastructure
+-------------------------------------------------------------------
+GitHub-hosted runners are ephemeral. Running `terraform apply` with local state
+in CI would either lose the state or create duplicate Render resources on the
+next run. Committing state is also wrong because it can contain secrets.
+
+Decision:
+- Local, gitignored state is the default so a single operator can run
+  `terraform apply` immediately.
+- The GitHub Actions Terraform workflow only runs fmt/validate (and an optional
+  read-only plan on manual dispatch, when credentials exist).
+- versions.tf contains a commented S3 backend block; production should use a
+  remote backend (S3 + DynamoDB lock, Terraform Cloud, etc.) before CI applies.
+This is a deliberate trade-off, not an oversight.
+
+13. Render Terraform provider has free-plan drift
+--------------------------------------------------
+The provider can report perpetual changes for fields Render manages itself on
+free services, notably maintenance_mode and num_instances. The provider docs
+also listed only paid plan names for render_web_service even though the API
+accepts "free".
+
+Resolution:
+- plan defaults to "free", which is accepted by the Render API in current
+  provider versions.
+- lifecycle.ignore_changes covers Render-managed fields so a plan does not
+  constantly try to change them.
+- If a future provider version rejects "free", set plan = "starter" in
+  terraform.tfvars.
+
+14. Two IaC paths can fight each other
+--------------------------------------
+Both terraform/ and render.yaml can create a service named "spendwise" and a
+database named "spendwise-db". If both are applied, they can overwrite each
+other's settings or cause confusing drift.
+
+Resolution:
+- Terraform is documented as the source of truth.
+- render.yaml is an optional one-click alternative for people who do not want
+  Terraform.
+- The render.yaml header explicitly says to use one path, not both.
+
+15. GHCR requires a lowercase image name and package permission
+----------------------------------------------------------------
+Docker image references must be lowercase, but GitHub repository owners can
+contain uppercase characters. `ghcr.io/${{ github.repository }}` can therefore
+produce an invalid tag.
+
+Resolution:
+- A dedicated step computes `ghcr.io/${GITHUB_REPOSITORY,,}`.
+- The docker job requests `packages: write`.
+- Publishing only runs on push to main, because pull requests from forks cannot
+  write packages with GITHUB_TOKEN.
+
+16. The container smoke test needed cleanup and a timeout
+----------------------------------------------------------
+A `docker run` that succeeds does not mean the app is ready; uvicorn may still be
+starting. The CI step polls /health for up to 60 seconds, prints container logs
+on failure, and removes the container through a shell trap so repeated runs do
+not collide on the name or port.
+
+17. Kubernetes Secrets cannot be committed
+-------------------------------------------
+The app and Postgres both need credentials. Committing a real Secret to Git is
+not acceptable, but the app Deployment must reference a Secret that exists.
+
+Resolution:
+- k8s/base contains only secret.example.yaml, which is not in the Kustomize
+  resources list.
+- The kind overlay generates a throwaway dev-only Secret with
+  generatorOptions.disableNameSuffixHash = true so the name stays stable.
+- The prod overlay expects an out-of-band Secret. The README recommends Sealed
+  Secrets or External Secrets Operator for real clusters.
+- The CI Kubernetes workflow does not manage the Secret, so it cannot overwrite
+  production credentials.
+
+18. The app can start before Postgres is ready
+-----------------------------------------------
+The app calls Base.metadata.create_all() on startup. In Kubernetes, Postgres may
+still be initialising, which would crash the app and cause a restart loop.
+A `wait-for-postgres` initContainer runs pg_isready until the database accepts
+connections, so the main container starts only when the schema call can succeed.
+
+19. Non-root + read-only root filesystem needed writable paths
+--------------------------------------------------------------
+The app image runs as UID 10001 and Kubernetes adds
+readOnlyRootFilesystem: true. Python and uvicorn may want scratch space, so an
+emptyDir is mounted at /tmp. PYTHONDONTWRITEBYTECODE=1 prevents .pyc writes.
+The Postgres container is intentionally different: the official image's
+entrypoint needs root to chown a fresh volume before dropping privileges.
+
+20. Private GHCR images need an imagePullSecret
+------------------------------------------------
+The CI publishes to GHCR. A private package cannot be pulled by a cluster
+without credentials. The manifests do not hard-code an imagePullSecret because
+it must be created per cluster.
+
+Resolution:
+- k8s/README.md documents making the package public or creating a registry
+  secret.
+- The optional Kubernetes workflow pins the Deployment to the exact commit SHA
+  image, which makes rollbacks and audits straightforward.
+
+21. Ingress and TLS are cluster-specific
+-----------------------------------------
+There is no universal ingress class or certificate issuer. The base Ingress uses
+nginx and a local hostname; the prod overlay patches the hostname. cert-manager
+or cloud load-balancer annotations must be added per environment.
+The manifests intentionally do not pretend to provide TLS out of the box.
+
+22. No migration tool
+---------------------
+The app uses Base.metadata.create_all() at startup. That works for a fresh demo
+database but does not handle column changes or rollbacks safely.
+
+This is acceptable for the current schema but is listed in next.txt as the next
+important production improvement (Alembic).
+
+23. Windows development vs Linux CI
+------------------------------------
+The project is being developed on Windows, while Docker and GitHub Actions run
+Linux. Shell syntax, line endings, file permissions, and base64 commands differ.
+Workflows use bash on ubuntu-latest; next.txt gives PowerShell equivalents for
+local Terraform and secret setup. Kubeconfig base64 in PowerShell is different
+from `base64 --decode` on Linux and is documented separately.
+
+24. Free database connection pooling is unavailable
+----------------------------------------------------
+Render's free Postgres does not support managed PgBouncer, and the database has
+a 100-connection limit. SQLAlchemy's default pool is small enough for this demo,
+but a larger deployment should enable connection pooling and tune pool_size /
+max_overflow. This is a capacity risk, not a current bug.
+
+25. Security scope is unchanged and must stay honest
+-----------------------------------------------------
+The deployment is more production-shaped, but the application still has no
+authentication, authorization, CSRF protection, rate limiting, or multi-tenant
+isolation. It must not be presented as safe for real financial data. The README
+and next.txt keep this limitation explicit.
+
+26. Local tooling gaps slowed verification
+------------------------------------------
+Terraform was not installed on the development machine, the Docker Desktop
+daemon was not running, and actionlint refused to scan workflows because the
+folder was not a Git repository.
+
+Resolution:
+- Terraform 1.9.8 was downloaded to a temporary directory for validation.
+- Docker Desktop was started so the image, health check, SQLite volume, and
+  PostgreSQL path could be exercised for real.
+- actionlint was run against a temporary Git repository containing the workflow
+  files.
+These were environment problems, not application problems, but they are part of
+the honest history of the work.
+
+
+WHAT WAS VERIFIED LOCALLY
+--------------------------
+The following checks were actually run, not just written down:
+
+- pytest -q                                  -> 1 passed
+- docker build                               -> image built successfully
+- docker run + GET /health                   -> {"status":"ok"}
+- GET /                                       -> HTTP 200
+- docker compose up + POST /expenses + GET / -> SQLite volume and UI work
+- App container against postgres:17-alpine   -> expense row persisted in Postgres
+- terraform init / validate (provider 1.9.2) -> configuration valid
+- kubectl kustomize base/kind/prod           -> all overlays render
+- kubeconform -strict                        -> 7/8/7 resources valid, 0 invalid
+- actionlint                                 -> workflows clean
+
+Not verified locally because it requires the owner's Render account:
+- terraform apply against the Render API
+- creation of the real Render Postgres and web service
+- a live deploy hook call and a live Render deployment
+
+
+SUMMARY
+-------
+The hard part was not writing YAML. It was reconciling four different delivery
+models:
+- Docker: how the process is packaged and started.
+- GitHub Actions: when a commit is trusted enough to deploy.
+- Terraform: how Render resources and the database connection are created.
+- Kubernetes: a portable runtime that Render itself does not provide.
+
+The repository now keeps those concerns separate, documents the boundaries, and
+fails safely when credentials or cluster-specific pieces are missing.

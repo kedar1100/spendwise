@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SpendWise · Expense Tracker</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <link href="{{ url_for('static', path='/styles.css') }}" rel="stylesheet">
+</head>
+<body>
+<nav class="navbar navbar-dark bg-dark">
+  <div class="container"><a class="navbar-brand fw-bold" href="/">SpendWise</a><span class="navbar-text">Personal expense tracker</span></div>
+</nav>
+<main class="container py-4">
+  <div class="d-flex flex-wrap justify-content-between align-items-center mb-4">
+    <div><h1 class="h3 mb-1">Your spending overview</h1><p class="text-secondary mb-0">Track expenses. Understand where your money goes.</p></div>
+    <span class="badge text-bg-success">API healthy · <a class="text-white" href="/health">/health</a></span>
+  </div>
+  <div class="row g-3 mb-4">
+    <div class="col-md-4"><div class="card metric-card"><div class="card-body"><div class="text-secondary small">All-time spending</div><div class="display-6 fw-semibold">₹{{ "%.2f"|format(total) }}</div></div></div></div>
+    <div class="col-md-8"><div class="card metric-card"><div class="card-body"><div class="fw-semibold mb-2">Spending by category</div>
+      {% if categories %}<div class="d-flex flex-wrap gap-2">{% for category, amount in categories %}<span class="badge rounded-pill text-bg-light border">{{ category }} · ₹{{ "%.2f"|format(amount) }}</span>{% endfor %}</div>{% else %}<span class="text-secondary small">Add an expense to see category totals.</span>{% endif %}
+    </div></div></div>
+  </div>
+  <div class="row g-4">
+    <section class="col-lg-4">
+      <div class="card"><div class="card-body">
+        <h2 class="h5 mb-3">Add an expense</h2>
+        <form method="post" action="/expenses">
+          <div class="mb-3"><label class="form-label" for="title">Description</label><input class="form-control" id="title" name="title" maxlength="100" required placeholder="e.g. Lunch"></div>
+          <div class="mb-3"><label class="form-label" for="category">Category</label>
+            <select class="form-select" id="category" name="category" required>
+              <option value="">Choose category</option><option>Food</option><option>Travel</option><option>Shopping</option><option>Bills</option><option>Education</option><option>Health</option><option>Other</option>
+            </select>
+          </div>
+          <div class="mb-3"><label class="form-label" for="amount">Amount (INR)</label><input class="form-control" id="amount" name="amount" type="number" min="0.01" step="0.01" required placeholder="250.00"></div>
+          <div class="mb-3"><label class="form-label" for="spent_on">Date</label><input class="form-control" id="spent_on" name="spent_on" type="date" value="{{ today }}" required></div>
+          <div class="mb-3"><label class="form-label" for="notes">Notes (optional)</label><textarea class="form-control" id="notes" name="notes" maxlength="300" rows="2"></textarea></div>
+          <button class="btn btn-primary w-100" type="submit">Save expense</button>
+        </form>
+      </div></div>
+    </section>
+    <section class="col-lg-8">
+      <div class="card"><div class="card-body">
+        <div class="d-flex justify-content-between align-items-center mb-3"><h2 class="h5 mb-0">Recent transactions</h2><span class="text-secondary small">{{ expenses|length }} records</span></div>
+        {% if expenses %}
+        <div class="table-responsive"><table class="table align-middle">
+          <thead><tr><th>Description</th><th>Category</th><th>Date</th><th class="text-end">Amount</th><th></th></tr></thead>
+          <tbody>{% for expense in expenses %}
+          <tr><td><div class="fw-semibold">{{ expense.title }}</div>{% if expense.notes %}<div class="small text-secondary">{{ expense.notes }}</div>{% endif %}</td><td><span class="badge text-bg-light border">{{ expense.category }}</span></td><td class="text-secondary">{{ expense.spent_on }}</td><td class="text-end fw-semibold">₹{{ "%.2f"|format(expense.amount) }}</td><td class="text-end"><form method="post" action="/expenses/{{ expense.id }}/delete" onsubmit="return confirm('Delete this expense?')"><button class="btn btn-sm btn-outline-danger" type="submit" aria-label="Delete expense">Delete</button></form></td></tr>
+          {% endfor %}</tbody>
+        </table></div>
+        {% else %}<div class="empty-state text-center py-5"><div class="display-6">₹</div><p class="text-secondary mb-0">No expenses yet. Add your first transaction.</p></div>{% endif %}
+      </div></div>
+    </section>
+  </div>
+  <footer class="text-center text-secondary small py-4">SpendWise · Built with FastAPI, SQLAlchemy and Docker</footer>
+</main>
+</body>
+</html>
